@@ -21,13 +21,14 @@ Hybrid search asks the server for keyword-only results when semantic search is u
 
 ## Install
 
-Requires Python 3.10+. From a checkout:
+Requires Python 3.10+.
 
 ```bash
-uv tool install .      # or: pipx install .
+uv tool install git+https://github.com/zkid18/amperstand-mcp
+# or: pipx install git+https://github.com/zkid18/amperstand-mcp
 ```
 
-This puts `amperstand-mcp` on your `PATH`.
+This puts `amperstand-mcp` on your `PATH`. From a checkout, `uv tool install .` does the same; reinstall with `--reinstall` to pick up changes.
 
 ## Configure
 
