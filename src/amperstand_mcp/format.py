@@ -16,6 +16,7 @@ _LINK = re.compile(r"\[([^\]]*)\]\([^)]*\)")
 _OPEN_LINK = re.compile(r"\[([^\]]*)\]\(\S*")
 _MARKUP = re.compile(r"</?mark>|\*\*|__")
 # Tracking URLs and link fragments cut mid-way by the snippet window.
+_INVISIBLE = re.compile("[\u034f\u00ad\u200b-\u200f\u2060\ufeff]")
 _LONG_TOKEN = re.compile(r"\S{60,}")
 
 
@@ -40,6 +41,16 @@ def _section_path(path: list[str]) -> list[str]:
             out.append(seg)
     return out
 
+
+def plain(text: str) -> str:
+    """Markdown without images and link addresses. In a newsletter those are often most of the text."""
+    text = _IMAGE.sub("", text)
+    text = _LINK.sub(r"\1", _LINK.sub(r"\1", text))  # twice: a linked image leaves its link behind
+    text = _INVISIBLE.sub("", text)
+    text = re.sub(r"[ \t]+\n", "\n", text)
+    return re.sub(r"\n{3,}", "\n\n", text).strip()
+
+
 # Fields of a doc that carry no meaning for a reader.
 _DOC_NOISE = {"body", "content_hash", "body_hash", "path", "captured", "updated"}
 
@@ -51,6 +62,25 @@ def _dumps(obj: Any) -> str:
 def _when(ts: str | None) -> str:
     """'2026-11-12T08:41:09.123Z' -> '2026-11-12 08:41'."""
     return ts[:16].replace("T", " ") if ts else "?"
+
+
+def _not_applied(data: dict[str, Any]) -> list[str]:
+    names = data.get("not_applied")
+    if not names:
+        return []
+    return [
+        f"**Not filtered: this vault server is too old for {', '.join(names)}.** "
+        "Check the dates and authors below yourself; the operator needs to update amperstand-core.",
+        "",
+    ]
+
+
+def _about(item: dict[str, Any]) -> str:
+    """'Ann Lee · 2026-11-12 · newsletter'"""
+    author = item.get("author") or (item.get("extra") or {}).get("author")
+    kind = item.get("type") or item.get("content_type")
+    day = (item.get("captured_at") or "")[:10]
+    return " · ".join(str(v) for v in (author, day, kind) if v)
 
 
 def _meta_line(meta: dict[str, Any] | None) -> str:
@@ -70,7 +100,13 @@ def _meta_line(meta: dict[str, Any] | None) -> str:
 
 
 def format_hits(
-    data: dict[str, Any], *, heading: str, client: VaultClient, fmt: ResponseFormat, empty_hint: str
+    data: dict[str, Any],
+    *,
+    heading: str,
+    client: VaultClient,
+    fmt: ResponseFormat,
+    empty_hint: str,
+    offset: int = 0,
 ) -> str:
     hits = data.get("results") or []
     meta = data.get("meta")
@@ -80,29 +116,50 @@ def format_hits(
                 "count": len(hits),
                 "results": [{**h, "url": client.doc_url(h["doc_id"])} for h in hits],
                 "meta": meta,
+                "has_more": bool(data.get("has_more")),
+                "not_applied": data.get("not_applied") or [],
             }
         )
     if not hits:
-        return f"{heading}\n\nNo results. {empty_hint}"
-    lines = [f"{heading} — {len(hits)} result{'s' if len(hits) != 1 else ''}, best first", ""]
-    for i, h in enumerate(hits, 1):
-        title = clean(h.get("section_title")) or "(untitled section)"
+        return "\n".join([heading, "", *_not_applied(data), f"No results. {empty_hint}"])
+    lines = [f"{heading} — {len(hits)} result{'s' if len(hits) != 1 else ''}, best first", "", *_not_applied(data)]
+    for i, h in enumerate(hits, offset + 1):
+        path = _section_path([*(h.get("section_path") or []), h.get("section_title") or ""])
+        title = clean(h.get("title")) or (path[0] if path else "(untitled)")
         lines.append(f"{i}. **{title}** — `{h['doc_id']}`")
-        path = _section_path(h.get("section_path") or [])
-        if len(path) > 1:
+        about = _about(h)
+        if h.get("matches", 1) > 1:
+            about += f"{' · ' if about else ''}{h['matches']} matching sections"
+        if about:
+            lines.append(f"   {about}")
+        if path and path[0] == title:
+            path = path[1:]
+        if path:
             lines.append(f"   Section: {' › '.join(path)}")
         snippet = clean(h.get("snippet"))
         if snippet:
             lines.append(f"   > {snippet}")
         lines.append(f"   {client.doc_url(h['doc_id'])}")
+    if data.get("has_more"):
+        lines += ["", f"_More available: repeat the search with offset={offset + len(hits)}._"]
     meta_line = _meta_line(meta)
     if meta_line:
         lines += ["", meta_line]
     return "\n".join(lines)
 
 
-def format_doc(doc: dict[str, Any], *, offset: int, max_chars: int, client: VaultClient, fmt: ResponseFormat) -> str:
+def format_doc(
+    doc: dict[str, Any],
+    *,
+    offset: int,
+    max_chars: int,
+    client: VaultClient,
+    fmt: ResponseFormat,
+    plain_text: bool = False,
+) -> str:
     body = doc.get("body") or ""
+    if plain_text:
+        body = plain(body)
     total = len(body)
     chunk = body[offset : offset + max_chars]
     end = offset + len(chunk)
@@ -121,6 +178,9 @@ def format_doc(doc: dict[str, Any], *, offset: int, max_chars: int, client: Vaul
             }
         )
     lines = [f"# {doc.get('title') or '(untitled)'}", "", f"- id: `{doc['id']}`"]
+    author = (doc.get("extra") or {}).get("author")
+    if author:
+        lines.append(f"- author: {author}")
     if doc.get("source"):
         lines.append(f"- source: {doc['source']}")
     kind = doc.get("content_type") or doc.get("type")
@@ -147,16 +207,67 @@ def format_list(data: dict[str, Any], *, client: VaultClient, fmt: ResponseForma
     cursor = data.get("next_cursor")
     if fmt == "json":
         slim = [{k: v for k, v in it.items() if k not in _DOC_NOISE} | {"url": client.doc_url(it["id"])} for it in items]
-        return _dumps({"count": len(items), "items": slim, "next_cursor": cursor, "has_more": bool(cursor)})
+        return _dumps({"count": len(items), "items": slim, "next_cursor": cursor, "has_more": bool(cursor),
+                       "not_applied": data.get("not_applied") or []})
     if not items:
         return "No documents match."
-    lines = [f"{len(items)} document{'s' if len(items) != 1 else ''}", ""]
+    lines = [f"{len(items)} document{'s' if len(items) != 1 else ''}", "", *_not_applied(data)]
     for it in items:
         kind = it.get("content_type") or it.get("type") or "doc"
         line = f"- **{it.get('title') or '(untitled)'}** — `{it['id']}` · {kind} · captured {_when(it.get('captured_at'))}"
+        author = (it.get("extra") or {}).get("author")
+        if author:
+            line += f" · {author}"
         if it.get("source"):
             line += f" · {it['source']}"
         lines.append(line)
     if cursor:
-        lines += ["", f"_More available: call amperstand_list_recent with cursor=\"{cursor}\"._"]
+        lines += ["", f"_More available: call amperstand_list_recent with cursor=\"{cursor}\" and the same filters._"]
+    return "\n".join(lines)
+
+
+def format_authors(data: dict[str, Any], *, fmt: ResponseFormat) -> str:
+    items = data.get("items") or []
+    if fmt == "json":
+        return _dumps({"count": len(items), "items": items})
+    if not items:
+        return "No authors match."
+    return "\n".join(
+        [f"{len(items)} author{'s' if len(items) != 1 else ''}, most documents first", ""]
+        + [f"- **{a['author']}**: {a['docs']}, newest {(a.get('last_captured') or '?')[:10]}" for a in items]
+    )
+
+
+_NEEDS_A_LOOK = {"failing", "stopped", "quiet", "failed"}
+
+
+def format_sync(data: dict[str, Any], *, fmt: ResponseFormat) -> str:
+    if fmt == "json":
+        return _dumps(data)
+    lines = ["## Mailboxes", ""]
+    for m in data.get("mailboxes") or []:
+        flag = "**" if m["state"] in _NEEDS_A_LOOK else ""
+        line = f"- {m['account']}: {flag}{m['state']}{flag}, newest mail {_when(m.get('last_message_at'))}, last saved {_when(m.get('last_saved_at'))}"
+        if m["state"] == "failing" and m.get("last_error"):
+            line += f". Error: {m['last_error']}"
+        if m.get("gave_up"):
+            line += f". {m['gave_up']} could not be saved"
+        lines.append(line)
+    if len(lines) == 2:
+        lines.append("None is being watched.")
+    lines += ["", "## RSS feeds", ""]
+    feeds = data.get("feeds") or []
+    for f in feeds:
+        status = f.get("last_status") or "never synced"
+        flag = "**" if status in _NEEDS_A_LOOK else ""
+        line = f"- {f.get('name') or f['url']}: {flag}{status}{flag}, last sync {_when(f.get('last_sync_at'))}"
+        if "last_new_at" in f:
+            line += f", last new item {_when(f['last_new_at'])}"
+        if f.get("last_error"):
+            line += f". Error: {f['last_error']}"
+        lines.append(line)
+    if not feeds:
+        lines.append("None is registered.")
+    lines += ["", "## Newest document by type", ""]
+    lines += [f"- {t['type'] or '(no type)'}: {_when(t['last_captured'])} ({t['docs']} in all)" for t in data.get("types") or []]
     return "\n".join(lines)

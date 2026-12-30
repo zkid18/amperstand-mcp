@@ -6,7 +6,7 @@ what went wrong and what to try next. Messages never include the API key.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any, Literal
 from urllib.parse import quote
@@ -31,6 +31,23 @@ _RERANK_UNAVAILABLE = {"rerank_unavailable", "rerank_provider_unavailable"}
 
 class VaultError(Exception):
     """A vault request failed. The message is safe to show to the model."""
+
+    def __init__(self, message: str, *, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+@dataclass(frozen=True)
+class Filters:
+    """Which documents to consider. Days are YYYY-MM-DD, both ends included."""
+
+    since: str | None = None
+    until: str | None = None
+    author: str | None = None
+    type: str | None = None
+
+    def given(self) -> dict[str, str]:
+        return {k: v for k, v in vars(self).items() if v}
 
 
 @dataclass(frozen=True)
@@ -58,30 +75,97 @@ class VaultClient:
         """Link to the doc in the server's web UI."""
         return f"{self.config.base_url}/ui/#/doc/{doc_id}"
 
-    async def search(self, query: str, *, mode: SearchMode, limit: int, rerank: bool) -> dict[str, Any]:
+    async def search(
+        self,
+        query: str,
+        *,
+        mode: SearchMode,
+        limit: int,
+        rerank: bool,
+        filters: Filters = Filters(),
+        offset: int = 0,
+        one_per_doc: bool = False,
+        prefer_recent: bool = False,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {"q": query, "limit": limit, **filters.given()}
+        if offset:
+            body["offset"] = offset
+        if one_per_doc:
+            body["group_by"] = "doc"
+        if prefer_recent:
+            body["prefer_recent"] = True
+        wanted = body.keys() - {"q", "limit"}
+
         if mode == "hybrid":
-            body = {"q": query, "limit": limit, "rerank": rerank, "allow_bm25_fallback": True}
             timeout = RERANK_TIMEOUT_S if rerank else DEFAULT_TIMEOUT_S
-            return await self._request("POST", "/vault/search/hybrid", json=body, timeout=timeout)
-        if mode == "semantic":
-            return await self._request("POST", "/vault/search/semantic", json={"q": query, "limit": limit})
-        return await self._request("POST", "/vault/search", json={"q": query, "limit": limit, "mode": "fts"})
+            data = await self._request(
+                "POST", "/vault/search/hybrid", timeout=timeout,
+                json={**body, "rerank": rerank, "allow_bm25_fallback": True},
+            )
+        elif mode == "semantic":
+            data = await self._request("POST", "/vault/search/semantic", json=body)
+        else:
+            data = await self._keyword_search(body)
+        return _settle(data, wanted)
+
+    async def _keyword_search(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Servers from before `keyword` mode have `fts`, where punctuation can be
+        a syntax error, and `substring`, which takes every word as it is."""
+        for mode, unusable in (("keyword", 422), ("fts", 400)):
+            try:
+                return await self._request("POST", "/vault/search", json={**body, "mode": mode})
+            except VaultError as exc:
+                if exc.status != unusable:
+                    raise
+        return await self._request("POST", "/vault/search", json={**body, "mode": "substring"})
 
     async def get_doc(self, doc_id: str) -> dict[str, Any]:
         return await self._request("GET", f"/vault/{_path_id(doc_id)}")
 
     async def related(self, doc_id: str, *, limit: int) -> dict[str, Any]:
-        return await self._request("GET", f"/vault/{_path_id(doc_id)}/related", params={"limit": limit})
+        params = {"limit": limit, "group_by": "doc"}
+        data = await self._request("GET", f"/vault/{_path_id(doc_id)}/related", params=params)
+        return _settle(data, {"group_by"})
 
     async def list_docs(
-        self, *, limit: int, order: ListOrder, since: str | None, cursor: str | None
+        self,
+        *,
+        limit: int,
+        order: ListOrder,
+        since: str | None,
+        cursor: str | None,
+        filters: Filters = Filters(),
     ) -> dict[str, Any]:
+        """`since` is about the last change; the dates in `filters` are about the capture."""
         params: dict[str, Any] = {"limit": limit, "order": order}
         if since:
             params["since"] = since
         if cursor:
             params["cursor"] = cursor
-        return await self._request("GET", "/vault", params=params)
+        names = {"since": "captured_since", "until": "captured_until"}
+        params |= {names.get(k, k): v for k, v in filters.given().items()}
+        data = await self._request("GET", "/vault", params=params)
+        if any(not _fits(item, filters) for item in data.get("items") or []):
+            data["not_applied"] = sorted(filters.given())
+        return data
+
+    async def authors(self, *, limit: int, filters: Filters) -> dict[str, Any]:
+        return await self._newer("/vault/authors", "a list of authors", {"limit": limit, **filters.given()})
+
+    async def sync_status(self) -> dict[str, Any]:
+        return await self._newer("/sync/status", "the state of its sources", {})
+
+    async def _newer(self, path: str, what: str, params: dict[str, Any]) -> dict[str, Any]:
+        """A route that older servers don't have."""
+        try:
+            return await self._request("GET", path, params=params)
+        except VaultError as exc:
+            if exc.status != 404:
+                raise
+            raise VaultError(
+                f"This vault server is too old to give {what}. The operator needs to update amperstand-core.",
+                status=404,
+            ) from exc
 
     async def _request(
         self,
@@ -107,11 +191,34 @@ class VaultClient:
                 "Check AMPERSTAND_URL and that the server is running."
             ) from exc
         if resp.status_code >= 400:
-            raise VaultError(_describe_error(resp, path))
+            raise VaultError(_describe_error(resp, path), status=resp.status_code)
         try:
             return resp.json()
         except ValueError as exc:
             raise VaultError(f"The vault returned a non-JSON response for {path}.") from exc
+
+
+def _settle(data: dict[str, Any], wanted: Iterable[str]) -> dict[str, Any]:
+    """Older servers ignore options they don't know. The answer of a newer one
+    says which it used, so name the rest in `not_applied`. One result per
+    document can be made up for here."""
+    missing = set(wanted) - (data.get("applied") or {}).keys()
+    if "group_by" in missing:
+        missing.discard("group_by")
+        first: dict[str, dict[str, Any]] = {}
+        for hit in data.get("results") or []:
+            seen = first.setdefault(hit["doc_id"], {**hit, "matches": 0})
+            seen["matches"] += 1
+        data = {**data, "results": list(first.values())}
+    return {**data, "not_applied": sorted(missing)} if missing else data
+
+
+def _fits(item: dict[str, Any], filters: Filters) -> bool:
+    """Whether a listed document can be the answer to `filters`."""
+    day = (item.get("captured_at") or "")[:10]
+    if day and ((filters.since and day < filters.since[:10]) or (filters.until and day > filters.until[:10])):
+        return False
+    return not filters.type or (item.get("type") or "").lower() == filters.type.lower()
 
 
 def _path_id(doc_id: str) -> str:

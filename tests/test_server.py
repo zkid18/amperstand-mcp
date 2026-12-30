@@ -79,7 +79,10 @@ async def test_lists_read_only_tools_and_prompt():
     async with client:
         tools = {t.name: t for t in (await client.list_tools()).tools}
         prompts = [p.name for p in (await client.list_prompts()).prompts]
-    assert set(tools) == {"amperstand_search", "amperstand_get_doc", "amperstand_related_docs", "amperstand_list_recent"}
+    assert set(tools) == {
+        "amperstand_search", "amperstand_get_doc", "amperstand_related_docs", "amperstand_list_recent",
+        "amperstand_list_authors", "amperstand_sync_status",
+    }
     for tool in tools.values():
         assert tool.annotations.read_only_hint is True
         assert tool.annotations.destructive_hint is False
@@ -94,7 +97,9 @@ async def test_hybrid_search_sends_auth_and_fallback_and_formats_hits():
         result = await client.call_tool("amperstand_search", {"query": "hardware iteration"})
     req = fake.requests[-1]
     assert req.headers["Authorization"] == f"Bearer {API_KEY}"
-    assert fake.last_body == {"q": "hardware iteration", "limit": 10, "rerank": False, "allow_bm25_fallback": True}
+    assert fake.last_body == {
+        "q": "hardware iteration", "limit": 10, "group_by": "doc", "rerank": False, "allow_bm25_fallback": True,
+    }
     out = text(result)
     assert not result.is_error
     assert DOC_ID in out and f"{BASE}/ui/#/doc/{DOC_ID}" in out
@@ -103,11 +108,11 @@ async def test_hybrid_search_sends_auth_and_fallback_and_formats_hits():
 
 
 @pytest.mark.anyio
-async def test_keyword_mode_uses_fts_and_never_reranks():
+async def test_keyword_mode_never_reranks():
     client, fake = make({("POST", "/vault/search"): httpx.Response(200, json={"results": []})})
     async with client:
         result = await client.call_tool("amperstand_search", {"query": "exact phrase", "mode": "keyword", "rerank": True})
-    assert fake.last_body == {"q": "exact phrase", "limit": 10, "mode": "fts"}
+    assert fake.last_body == {"q": "exact phrase", "limit": 10, "group_by": "doc", "mode": "keyword"}
     assert "No results" in text(result)
 
 
@@ -211,8 +216,8 @@ async def test_markdown_hits_dedupe_section_path_and_hide_raw_scores():
     client, _ = make({("POST", "/vault/search/hybrid"): httpx.Response(200, json={"results": [hit]})})
     async with client:
         out = text(await client.call_tool("amperstand_search", {"query": "x"}))
-    assert "**Takeaways**" in out and "****" not in out
-    assert "Section: Doc › Takeaways" in out
+    assert "1. **Doc**" in out and "****" not in out
+    assert "Section: Takeaways" in out
     assert "-0.03" not in out
 
 
@@ -221,3 +226,111 @@ def test_config_requires_url_and_key():
         VaultConfig.from_env({})
     cfg = VaultConfig.from_env({"AMPERSTAND_URL": " http://vault.test/ ", "AMPERSTAND_API_KEY": "k"})
     assert cfg.base_url == "http://vault.test"
+
+
+NEW_HIT = {**HIT, "title": "Why hardware is hard", "author": "Ann Lee", "type": "newsletter",
+           "captured_at": "2026-11-12T08:41:09Z", "matches": 3}
+
+
+@pytest.mark.anyio
+async def test_filters_reach_the_vault_and_hits_say_who_and_when():
+    applied = {"since": "2026-11-01", "author": "ann", "type": "newsletter", "group_by": "doc", "offset": 10}
+    answer = {"results": [NEW_HIT], "applied": applied, "has_more": True}
+    client, fake = make({("POST", "/vault/search/hybrid"): httpx.Response(200, json=answer)})
+    async with client:
+        out = text(await client.call_tool("amperstand_search", {
+            "query": "x", "since": "2026-11-01", "author": "ann", "type": "newsletter", "offset": 10}))
+    assert {k: fake.last_body[k] for k in applied} == applied
+    assert "until" not in fake.last_body and "prefer_recent" not in fake.last_body
+    assert "11. **Why hardware is hard**" in out
+    assert "Ann Lee · 2026-11-12 · newsletter · 3 matching sections" in out
+    assert "Section: Iteration speed" in out
+    assert "offset=11" in out and "Not filtered" not in out
+
+
+@pytest.mark.anyio
+async def test_an_old_server_that_ignores_filters_is_pointed_out():
+    other = {**HIT, "section_title": "Second section"}
+    client, _ = make({("POST", "/vault/search/hybrid"): httpx.Response(200, json={"results": [HIT, other]})})
+    async with client:
+        args = {"query": "x", "since": "2026-11-01", "author": "ann"}
+        out = text(await client.call_tool("amperstand_search", args))
+        empty = text(await client.call_tool("amperstand_search", {**args, "response_format": "json"}))
+        plain_call = text(await client.call_tool("amperstand_search", {"query": "x"}))
+    assert "Not filtered: this vault server is too old for author, since." in out
+    assert json.loads(empty)["not_applied"] == ["author", "since"]
+    assert "Not filtered" not in plain_call
+    assert plain_call.count(DOC_ID + "`") == 1 and "2 matching sections" in plain_call  # grouped here instead
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("query, expected", [("x", ["keyword", "fts"]), ("Ann's", ["keyword", "fts", "substring"])])
+async def test_keyword_mode_falls_back_on_an_old_server(query: str, expected: list[str]):
+    modes = []
+
+    def vault(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        modes.append(body["mode"])
+        status = {"keyword": 422, "fts": 400 if "'" in body["q"] else 200}.get(body["mode"], 200)
+        return httpx.Response(status, json={"detail": "syntax error", "results": [HIT]})
+
+    c = VaultClient(VaultConfig(BASE, API_KEY), transport=httpx.MockTransport(vault))
+    async with Client(build_server(c)) as client:
+        result = await client.call_tool("amperstand_search", {"query": query, "mode": "keyword"})
+    assert modes == expected and not result.is_error
+
+
+@pytest.mark.anyio
+async def test_list_recent_by_capture_date_and_author():
+    old = {k: v for k, v in DOC.items() if k != "body"} | {"extra": {"author": "Ann Lee"}}
+    client, fake = make({("GET", "/vault"): httpx.Response(200, json={"items": [old]})})
+    async with client:
+        good = text(await client.call_tool("amperstand_list_recent", {"captured_since": "2026-11-01", "author": "ann"}))
+        bad = text(await client.call_tool("amperstand_list_recent", {"captured_since": "2026-12-01"}))
+    assert dict(fake.requests[0].url.params) == {
+        "limit": "20", "order": "captured", "captured_since": "2026-11-01", "author": "ann"}
+    assert "Ann Lee" in good and "Not filtered" not in good
+    assert "Not filtered" in bad
+
+
+@pytest.mark.anyio
+async def test_get_doc_names_the_author_and_can_leave_out_links():
+    body = "![logo](https://i/x.png)\n\n[![pic](https://i/y.png)](https://t/1)\n\nRead [this](https://t/very-long) now\u200b."
+    doc = {**DOC, "body": body, "extra": {"author": "Ann Lee"}}
+    client, _ = make({("GET", f"/vault/{DOC_ID}"): httpx.Response(200, json=doc)})
+    async with client:
+        full = text(await client.call_tool("amperstand_get_doc", {"doc_id": DOC_ID}))
+        short = text(await client.call_tool("amperstand_get_doc", {"doc_id": DOC_ID, "plain_text": True}))
+    assert "- author: Ann Lee" in full and "https://t/very-long" in full
+    assert "Read this now." in short and "https://t" not in short and "https://i" not in short
+
+
+@pytest.mark.anyio
+async def test_authors_and_sync_status():
+    sync = {
+        "mailboxes": [
+            {"account": "main", "state": "failing", "last_message_at": "2026-11-12T08:41:09Z", "last_error": "bad login", "gave_up": 2},
+            {"account": "work", "state": "ok", "last_message_at": "2026-11-12T08:41:09Z", "last_saved_at": None},
+        ],
+        "feeds": [{"url": "https://blog.test/feed", "last_status": "failed", "last_error": "HTTP 404"}],
+        "types": [{"type": None, "docs": 3, "last_captured": "2026-11-01T00:00:00Z"}],
+    }
+    authors = {"items": [{"author": "Ann Lee", "docs": 4, "last_captured": "2026-11-12T08:41:09Z"}]}
+    client, fake = make({("GET", "/sync/status"): httpx.Response(200, json=sync),
+                         ("GET", "/vault/authors"): httpx.Response(200, json=authors)})
+    async with client:
+        status = text(await client.call_tool("amperstand_sync_status", {}))
+        who = text(await client.call_tool("amperstand_list_authors", {"type": "newsletter"}))
+    assert "main: **failing**" in status and "Error: bad login. 2 could not be saved" in status
+    assert "work: ok" in status and "**failed**" in status and "(no type): 2026-11-01" in status
+    assert "**Ann Lee**: 4, newest 2026-11-12" in who
+    assert dict(fake.requests[-1].url.params) == {"limit": "100", "type": "newsletter"}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("tool", ["amperstand_sync_status", "amperstand_list_authors"])
+async def test_tools_an_old_server_cannot_answer_say_so(tool: str):
+    client, _ = make({})
+    async with client:
+        result = await client.call_tool(tool, {})
+    assert result.is_error and "too old" in text(result)

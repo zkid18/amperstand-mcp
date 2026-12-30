@@ -8,16 +8,22 @@ It talks to the vault server's HTTP API with your API key. It runs locally over 
 
 | Tool | What it does |
 | --- | --- |
-| `amperstand_search` | Search in `hybrid` (default), `keyword` or `semantic` mode. Returns sections with `doc_id`, snippet, score and a web UI link. `rerank: true` re-scores hybrid results for precision. |
-| `amperstand_get_doc` | Read one document: metadata and Markdown body, paged by `offset` / `max_chars` for long documents. |
+| `amperstand_search` | Search in `hybrid` (default), `keyword` or `semantic` mode, limited by `since`, `until`, `author` and `type`. One result per document, with title, author, date, best passage and a web UI link. `prefer_recent` lets newer documents move up, `offset` pages, `rerank: true` re-scores hybrid results for precision. |
+| `amperstand_get_doc` | Read one document: metadata and Markdown body, paged by `offset` / `max_chars`. `plain_text: true` leaves out images and link addresses, which in newsletters can be most of the text. |
 | `amperstand_related_docs` | Documents similar in meaning to a given one. |
-| `amperstand_list_recent` | Newest documents by capture or update time, filtered by `since`, paged by `cursor`. |
+| `amperstand_list_recent` | Newest documents by capture or update time, filtered by `captured_since`, `captured_until`, `author`, `type` and `since` (last change), paged by `cursor`. |
+| `amperstand_list_authors` | Who the vault holds, with the number of documents and the newest date. |
+| `amperstand_sync_status` | Whether each mailbox and RSS feed is still bringing things in. |
 
 Every tool is read-only and takes `response_format: "markdown" | "json"`.
 
 The `amperstand_research` prompt takes a question and tells the model how to search the vault from several angles and cite what it finds.
 
 Hybrid search asks the server for keyword-only results when semantic search is unavailable, and labels them as such. With `rerank: true`, a request can take 20–60 seconds on a small CPU-only server; the tool waits up to 120 seconds.
+
+### Which server version
+
+Works with any `amperstand-core`. Filters, `keyword` mode without syntax errors and the author list need [zkid18/amperstand-core#10](https://github.com/zkid18/amperstand-core/pull/10); the sync status needs [#11](https://github.com/zkid18/amperstand-core/pull/11). An older server ignores filters it doesn't know. The tools notice, and say on top of the results that they aren't filtered.
 
 ## Install
 
