@@ -430,6 +430,19 @@ async def test_tools_an_old_server_cannot_answer_say_so(tool: str):
 
 
 @pytest.mark.anyio
+async def test_a_stopped_mailbox_shows_why():
+    sync = {"mailboxes": [{"account": "yahoo", "mailbox": "Newsletters", "state": "stopped",
+                           "last_check_at": "2026-06-24T10:00:00Z", "last_error": "LOGIN failed",
+                           "last_error_at": "2026-06-24T10:00:00Z", "to_retry": 3}],
+            "feeds": [], "types": []}
+    client, _ = make({("GET", "/sync/status"): httpx.Response(200, json=sync)})
+    async with client:
+        out = text(await client.call_tool("amperstand_sync_status", {}))
+    assert "- yahoo (Newsletters): **stopped**, last check 2026-06-24 10:00" in out
+    assert "Error at 2026-06-24 10:00: LOGIN failed. 3 waiting to be saved again" in out
+
+
+@pytest.mark.anyio
 async def test_an_ignored_ordering_option_is_not_called_a_filter():
     client, _ = make({("POST", "/vault/search/hybrid"): httpx.Response(200, json={"results": [HIT]})})
     async with client:

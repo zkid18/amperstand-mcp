@@ -254,10 +254,18 @@ def format_sync(data: dict[str, Any], *, fmt: ResponseFormat) -> str:
         return _dumps(data)
     lines = ["## Mailboxes", ""]
     for m in data.get("mailboxes") or []:
+        name = m["account"] if m.get("mailbox") in (None, "", "INBOX") else f"{m['account']} ({m['mailbox']})"
         flag = "**" if m["state"] in _NEEDS_A_LOOK else ""
-        line = f"- {m['account']}: {flag}{m['state']}{flag}, newest mail {_when(m.get('last_message_at'))}, last saved {_when(m.get('last_saved_at'))}"
-        if m["state"] == "failing" and m.get("last_error"):
-            line += f". Error: {m['last_error']}"
+        line = (
+            f"- {name}: {flag}{m['state']}{flag}, last check {_when(m.get('last_check_at'))}, "
+            f"newest mail {_when(m.get('last_message_at'))}, last saved {_when(m.get('last_saved_at'))}"
+        )
+        # A mailbox that kept failing is reported as stopped; its error is the reason.
+        if m["state"] in ("failing", "stopped") and m.get("last_error"):
+            at = f" at {_when(m['last_error_at'])}" if m.get("last_error_at") else ""
+            line += f". Error{at}: {m['last_error']}"
+        if m.get("to_retry"):
+            line += f". {m['to_retry']} waiting to be saved again"
         if m.get("gave_up"):
             line += f". {m['gave_up']} could not be saved"
         lines.append(line)

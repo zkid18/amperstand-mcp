@@ -233,8 +233,9 @@ def build_server(client: VaultClient, **server_options: Any) -> MCPServer:
 
     @mcp.tool(title="Check what feeds the vault", annotations=READ_ONLY)
     async def amperstand_sync_status(response_format: Fmt = "markdown") -> str:
-        """Is every source still bringing things in? Each mailbox and RSS feed with its state, newest item and last
-        error, and the newest document of each type. Use it when something expected is missing from the vault.
+        """Is every source still bringing things in? Each mailbox with its state, last check, newest mail and last
+        error; each RSS feed with its last sync and error; and the newest document of each type. Use it when
+        something expected is missing from the vault.
         """
         try:
             data = await client.sync_status()
