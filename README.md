@@ -2,7 +2,7 @@
 
 MCP server for an [Amperstand](https://github.com/zkid18/amperstand-core) vault. Any MCP client (Claude Code, Claude Desktop, Cursor) can search the vault, read documents in full and find related ones, citing documents by id.
 
-It talks to the vault server's HTTP API with your API key. It runs locally over stdio and needs no changes on the server. To use the vault from claude.ai, the mobile apps or Cowork, with your computer off, put the [remote server](REMOTE.md) next to the vault.
+It talks to the vault server's HTTP API with your API key and runs locally over stdio. To use the vault from claude.ai, the mobile apps or Cowork, with your computer off, put the [remote server](REMOTE.md) next to the vault.
 
 ## Tools
 
@@ -13,7 +13,7 @@ It talks to the vault server's HTTP API with your API key. It runs locally over 
 | `amperstand_related_docs` | Documents similar in meaning to a given one. |
 | `amperstand_list_recent` | Newest documents by capture or update time, filtered by `captured_since`, `captured_until`, `author`, `type` and `since` (last change), paged by `cursor`. |
 | `amperstand_list_authors` | Who the vault holds, with the number of documents and the newest date. |
-| `amperstand_sync_status` | Whether each mailbox and RSS feed is still bringing things in. |
+| `amperstand_sync_status` | The state of each mailbox and RSS feed, with its last check and last error, and the newest document of each type. |
 
 Every tool is read-only and takes `response_format: "markdown" | "json"`.
 
@@ -21,9 +21,13 @@ The `amperstand_research` prompt takes a question and tells the model how to sea
 
 Hybrid search asks the server for keyword-only results when semantic search is unavailable, and labels them as such. With `rerank: true`, a request can take 20–60 seconds on a small CPU-only server; the tool waits up to 120 seconds.
 
-### Which server version
+### Vault server version
 
-Works with any `amperstand-core`. Filters, `keyword` mode without syntax errors and the author list need [zkid18/amperstand-core#10](https://github.com/zkid18/amperstand-core/pull/10); the sync status needs [#11](https://github.com/zkid18/amperstand-core/pull/11). An older server ignores filters it doesn't know. The tools notice, and say on top of the results that they aren't filtered.
+The filters, `prefer_recent`, `offset`, one result per document, `amperstand_list_authors` and `amperstand_sync_status` need an `amperstand-core` server that has them. Against one that doesn't:
+
+- Search and related documents group and page the server's best 100 sections themselves, and say when that gives fewer results than asked for.
+- Results start with a line naming the options the server ignored.
+- `amperstand_list_authors` and `amperstand_sync_status` return an error saying the server lacks them.
 
 ## Install
 
