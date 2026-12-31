@@ -152,9 +152,9 @@ class VaultClient:
         """One page of results. `ask(n)` requests n of them.
 
         A server without search options ignores group_by and offset and answers with
-        sections from the top. From one, take up to LEGACY_LIMIT sections and cut the
-        page here, saying so when it comes out short. A slow (reranked) search isn't
-        asked twice: its first answer is used, and later searches ask for the most.
+        sections from the top. From one, ask for LEGACY_LIMIT sections and cut the page
+        here, saying so when it comes out short. A slow (reranked) search isn't asked
+        twice: its first answer is used, and later searches ask for the most at once.
         """
         cut_here = by_doc or offset > 0
         asked = LEGACY_LIMIT if cut_here and self._has_options is False else limit
@@ -174,7 +174,9 @@ class VaultClient:
         hits = _group(sections) if by_doc else sections
         page = hits[offset : offset + limit]
         out = {**data, "results": page, "has_more": len(hits) > offset + limit}
-        if len(page) < limit and len(sections) >= asked:
+        # Short because of the grouping or paging, not for want of matches. Such a server
+        # may also cap its answer below what was asked for, so that can't tell.
+        if len(page) < limit and len(sections) >= limit:
             missing = " or ".join(what for what, on in (("group by document", by_doc), ("page", offset > 0)) if on)
             out["note"] = (
                 f"{len(page)} of the {limit} results asked for. This vault server can't {missing}, "

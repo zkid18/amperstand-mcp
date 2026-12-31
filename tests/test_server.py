@@ -327,12 +327,14 @@ def sections(docs: int, per_doc: int = 4) -> list[dict]:
     return [{**HIT, "doc_id": f"D{d:02}", "section_title": f"s{i}"} for d in range(docs) for i in range(per_doc)]
 
 
-def old_server(pool: list[dict], limits: list[int], *, then_new_after: int | None = None):
-    """A vault that ignores group_by and offset; records the limit of each request."""
+def old_server(pool: list[dict], limits: list[int], *, then_new_after: int | None = None, cap: int = 100):
+    """A vault that ignores group_by and offset and answers at most `cap` results;
+    records the limit of each request."""
 
     def vault(request: httpx.Request) -> httpx.Response:
         limit = json.loads(request.content)["limit"] if request.content else int(request.url.params["limit"])
         limits.append(limit)
+        limit = min(limit, cap)
         if then_new_after is not None and len(limits) > then_new_after:
             docs = [{**h, "matches": 4} for h in pool[::4]]
             return httpx.Response(200, json={"results": docs[:limit], "applied": {"group_by": "doc"}, "has_more": False})
@@ -374,6 +376,17 @@ async def test_a_short_page_from_an_old_server_with_little_to_give_has_no_note()
     async with old_server(sections(2), limits) as client:  # 8 sections in all
         out = text(await client.call_tool("amperstand_search", {"query": "x"}))
     assert limits == [10] and "2 results" in out and "asked for" not in out
+
+
+@pytest.mark.anyio
+async def test_an_old_server_that_caps_its_answer_still_gets_the_note():
+    limits: list[int] = []
+    async with old_server(sections(25), limits, cap=60) as client:  # 15 docs in its 60 sections
+        out = json.loads(text(await client.call_tool(
+            "amperstand_search", {"query": "x", "offset": 10, "response_format": "json"})))
+    assert limits == [10, 100]
+    assert out["count"] == 5 and out["has_more"] is False
+    assert out["note"].startswith("5 of the 10 results asked for") and "best 60 sections" in out["note"]
 
 
 @pytest.mark.anyio

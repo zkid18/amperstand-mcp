@@ -25,7 +25,7 @@ Hybrid search asks the server for keyword-only results when semantic search is u
 
 The filters, `prefer_recent`, `offset`, one result per document, `amperstand_list_authors` and `amperstand_sync_status` need an `amperstand-core` server that has them. Against one that doesn't:
 
-- Search and related documents group and page the server's best 100 sections themselves, and say when that gives fewer results than asked for.
+- Search and related documents group and page the best sections the server returns, and say when that gives fewer results than asked for.
 - Results start with a line naming the options the server ignored.
 - `amperstand_list_authors` and `amperstand_sync_status` return an error saying the server lacks them.
 
