@@ -245,7 +245,7 @@ async def test_filters_reach_the_vault_and_hits_say_who_and_when():
     assert "11. **Why hardware is hard**" in out
     assert "Ann Lee · 2026-11-12 · newsletter · 3 matching sections" in out
     assert "Section: Iteration speed" in out
-    assert "offset=11" in out and "Not filtered" not in out
+    assert "offset=11" in out and "ignored" not in out
 
 
 @pytest.mark.anyio
@@ -257,9 +257,9 @@ async def test_an_old_server_that_ignores_filters_is_pointed_out():
         out = text(await client.call_tool("amperstand_search", args))
         empty = text(await client.call_tool("amperstand_search", {**args, "response_format": "json"}))
         plain_call = text(await client.call_tool("amperstand_search", {"query": "x"}))
-    assert "Not filtered: this vault server is too old for author, since." in out
+    assert "**This vault server ignored author, since.** The results are not filtered by them" in out
     assert json.loads(empty)["not_applied"] == ["author", "since"]
-    assert "Not filtered" not in plain_call
+    assert "ignored" not in plain_call
     assert plain_call.count(DOC_ID + "`") == 1 and "2 matching sections" in plain_call  # grouped here instead
 
 
@@ -280,17 +280,110 @@ async def test_keyword_mode_falls_back_on_an_old_server(query: str, expected: li
     assert modes == expected and not result.is_error
 
 
+LISTED = {k: v for k, v in DOC.items() if k != "body"}
+
+
 @pytest.mark.anyio
-async def test_list_recent_by_capture_date_and_author():
-    old = {k: v for k, v in DOC.items() if k != "body"} | {"extra": {"author": "Ann Lee"}}
-    client, fake = make({("GET", "/vault"): httpx.Response(200, json={"items": [old]})})
+async def test_list_recent_trusts_a_server_with_filters():
+    # The author comes from the body's front matter, so the listed metadata doesn't show it.
+    authors = {"items": [{"author": "Ann Lee", "docs": 1, "last_captured": None}]}
+    client, fake = make({("GET", "/vault"): httpx.Response(200, json={"items": [LISTED]}),
+                         ("GET", "/vault/authors"): httpx.Response(200, json=authors)})
     async with client:
-        good = text(await client.call_tool("amperstand_list_recent", {"captured_since": "2026-11-01", "author": "ann"}))
-        bad = text(await client.call_tool("amperstand_list_recent", {"captured_since": "2026-12-01"}))
+        first = text(await client.call_tool("amperstand_list_recent", {"captured_since": "2026-11-01", "author": "ann"}))
+        again = text(await client.call_tool("amperstand_list_recent", {"type": "newsletter"}))
     assert dict(fake.requests[0].url.params) == {
         "limit": "20", "order": "captured", "captured_since": "2026-11-01", "author": "ann"}
-    assert "Ann Lee" in good and "Not filtered" not in good
-    assert "Not filtered" in bad
+    assert "ignored" not in first and "ignored" not in again
+    assert [r.url.path for r in fake.requests] == ["/vault", "/vault/authors", "/vault"]  # asked once
+
+
+@pytest.mark.anyio
+async def test_list_recent_flags_filters_an_old_server_ignored():
+    client, _ = make({("GET", "/vault"): httpx.Response(200, json={"items": [LISTED]})})
+    async with client:
+        by_author = text(await client.call_tool("amperstand_list_recent", {"author": "ann"}))
+        by_date = json.loads(text(await client.call_tool(
+            "amperstand_list_recent", {"captured_since": "2026-11-01", "response_format": "json"})))
+        unfiltered = text(await client.call_tool("amperstand_list_recent", {}))
+    assert "**This vault server ignored author.** The results are not filtered by them" in by_author
+    assert by_date["not_applied"] == ["captured_since"]
+    assert "ignored" not in unfiltered
+
+
+@pytest.mark.anyio
+async def test_a_search_answer_tells_whether_lists_are_filtered():
+    answer = {"results": [HIT], "applied": {"group_by": "doc", "offset": 0, "prefer_recent": False}}
+    client, fake = make({("GET", "/vault"): httpx.Response(200, json={"items": [LISTED]}),
+                         ("POST", "/vault/search/hybrid"): httpx.Response(200, json=answer)})
+    async with client:
+        await client.call_tool("amperstand_search", {"query": "x"})
+        out = text(await client.call_tool("amperstand_list_recent", {"author": "ann"}))
+    assert "ignored" not in out and "/vault/authors" not in [r.url.path for r in fake.requests]
+
+
+def sections(docs: int, per_doc: int = 4) -> list[dict]:
+    """What a server without search options answers: sections, best first, a doc's together."""
+    return [{**HIT, "doc_id": f"D{d:02}", "section_title": f"s{i}"} for d in range(docs) for i in range(per_doc)]
+
+
+def old_server(pool: list[dict], limits: list[int], *, then_new_after: int | None = None):
+    """A vault that ignores group_by and offset; records the limit of each request."""
+
+    def vault(request: httpx.Request) -> httpx.Response:
+        limit = json.loads(request.content)["limit"] if request.content else int(request.url.params["limit"])
+        limits.append(limit)
+        if then_new_after is not None and len(limits) > then_new_after:
+            docs = [{**h, "matches": 4} for h in pool[::4]]
+            return httpx.Response(200, json={"results": docs[:limit], "applied": {"group_by": "doc"}, "has_more": False})
+        return httpx.Response(200, json={"results": pool[:limit]})
+
+    return Client(build_server(VaultClient(VaultConfig(BASE, API_KEY), transport=httpx.MockTransport(vault))))
+
+
+@pytest.mark.anyio
+async def test_an_old_server_is_asked_for_enough_sections_to_fill_the_page():
+    limits: list[int] = []
+    async with old_server(sections(25), limits) as client:
+        first = json.loads(text(await client.call_tool("amperstand_search", {"query": "x", "response_format": "json"})))
+        page3 = text(await client.call_tool("amperstand_search", {"query": "x", "offset": 20}))
+        related = json.loads(text(await client.call_tool(
+            "amperstand_related_docs", {"doc_id": DOC_ID, "limit": 5, "response_format": "json"})))
+    assert limits == [10, 100, 100, 100]  # after the first answer, the most is asked for at once
+    assert first["count"] == 10 and first["has_more"] is True and first["note"] is None
+    assert [h["doc_id"] for h in first["results"]] == [f"D{d:02}" for d in range(10)]
+    assert first["results"][0]["matches"] == 4
+    assert "21. **" in page3 and "25. **" in page3 and "26. **" not in page3
+    assert "5 of the 10 results asked for. This vault server can't group by document or page" in page3
+    assert related["count"] == 5 and related["note"] is None
+
+
+@pytest.mark.anyio
+async def test_an_old_server_is_not_asked_twice_for_a_reranked_search():
+    limits: list[int] = []
+    async with old_server(sections(25), limits) as client:
+        out = text(await client.call_tool("amperstand_search", {"query": "x", "rerank": True}))
+    assert limits == [10]
+    assert "3 of the 10 results asked for. This vault server can't group by document, so" in out
+    assert "best 10 sections" in out
+
+
+@pytest.mark.anyio
+async def test_a_short_page_from_an_old_server_with_little_to_give_has_no_note():
+    limits: list[int] = []
+    async with old_server(sections(2), limits) as client:  # 8 sections in all
+        out = text(await client.call_tool("amperstand_search", {"query": "x"}))
+    assert limits == [10] and "2 results" in out and "asked for" not in out
+
+
+@pytest.mark.anyio
+async def test_a_server_updated_meanwhile_gets_its_page_cut_to_the_limit():
+    limits: list[int] = []
+    async with old_server(sections(25), limits, then_new_after=2) as client:
+        await client.call_tool("amperstand_search", {"query": "x"})  # old: asks 10, then 100
+        out = json.loads(text(await client.call_tool("amperstand_search", {"query": "x", "response_format": "json"})))
+    assert limits == [10, 100, 100]
+    assert out["count"] == 10 and out["has_more"] is True and out["not_applied"] == [] and out["note"] is None
 
 
 @pytest.mark.anyio
@@ -334,3 +427,12 @@ async def test_tools_an_old_server_cannot_answer_say_so(tool: str):
     async with client:
         result = await client.call_tool(tool, {})
     assert result.is_error and "too old" in text(result)
+
+
+@pytest.mark.anyio
+async def test_an_ignored_ordering_option_is_not_called_a_filter():
+    client, _ = make({("POST", "/vault/search/hybrid"): httpx.Response(200, json={"results": [HIT]})})
+    async with client:
+        out = text(await client.call_tool("amperstand_search", {"query": "x", "prefer_recent": True}))
+    assert "**This vault server ignored prefer_recent.** The operator can update amperstand-core" in out
+    assert "not filtered" not in out

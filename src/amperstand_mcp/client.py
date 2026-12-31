@@ -6,7 +6,7 @@ what went wrong and what to try next. Messages never include the API key.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any, Literal
 from urllib.parse import quote
@@ -17,6 +17,9 @@ DEFAULT_TIMEOUT_S = 30.0
 # Reranked hybrid search runs a cross-encoder or an LLM over the candidates;
 # on a small CPU-only host that takes tens of seconds.
 RERANK_TIMEOUT_S = 120.0
+
+# The most results a vault server without search options gives for one request.
+LEGACY_LIMIT = 100
 
 SearchMode = Literal["hybrid", "keyword", "semantic"]
 ListOrder = Literal["captured", "updated"]
@@ -73,6 +76,9 @@ class VaultClient:
     def __init__(self, config: VaultConfig, *, transport: httpx.AsyncBaseTransport | None = None) -> None:
         self.config = config
         self._transport = transport
+        # Whether the server takes the search options (filters, group_by, offset), as its
+        # last answer showed. None until one comes. A server without them ignores them.
+        self._has_options: bool | None = None
 
     def doc_url(self, doc_id: str) -> str:
         """Link to the doc in the server's web UI."""
@@ -90,26 +96,27 @@ class VaultClient:
         one_per_doc: bool = False,
         prefer_recent: bool = False,
     ) -> dict[str, Any]:
-        body: dict[str, Any] = {"q": query, "limit": limit, **filters.given()}
+        options: dict[str, Any] = dict(filters.given())
         if offset:
-            body["offset"] = offset
+            options["offset"] = offset
         if one_per_doc:
-            body["group_by"] = "doc"
+            options["group_by"] = "doc"
         if prefer_recent:
-            body["prefer_recent"] = True
-        wanted = body.keys() - {"q", "limit"}
+            options["prefer_recent"] = True
 
-        if mode == "hybrid":
-            timeout = RERANK_TIMEOUT_S if rerank else DEFAULT_TIMEOUT_S
-            data = await self._request(
-                "POST", "/vault/search/hybrid", timeout=timeout,
-                json={**body, "rerank": rerank, "allow_bm25_fallback": True},
-            )
-        elif mode == "semantic":
-            data = await self._request("POST", "/vault/search/semantic", json=body)
-        else:
-            data = await self._keyword_search(body)
-        return _settle(data, wanted)
+        async def ask(n: int) -> dict[str, Any]:
+            body = {"q": query, "limit": n, **options}
+            if mode == "hybrid":
+                timeout = RERANK_TIMEOUT_S if rerank else DEFAULT_TIMEOUT_S
+                return await self._request(
+                    "POST", "/vault/search/hybrid", timeout=timeout,
+                    json={**body, "rerank": rerank, "allow_bm25_fallback": True},
+                )
+            if mode == "semantic":
+                return await self._request("POST", "/vault/search/semantic", json=body)
+            return await self._keyword_search(body)
+
+        return await self._page(ask, options, limit=limit, offset=offset, by_doc=one_per_doc, slow=rerank)
 
     async def _keyword_search(self, body: dict[str, Any]) -> dict[str, Any]:
         """Servers from before `keyword` mode have `fts`, where punctuation can be
@@ -126,9 +133,55 @@ class VaultClient:
         return await self._request("GET", f"/vault/{_path_id(doc_id)}")
 
     async def related(self, doc_id: str, *, limit: int) -> dict[str, Any]:
-        params = {"limit": limit, "group_by": "doc"}
-        data = await self._request("GET", f"/vault/{_path_id(doc_id)}/related", params=params)
-        return _settle(data, {"group_by"})
+        async def ask(n: int) -> dict[str, Any]:
+            params = {"limit": n, "group_by": "doc"}
+            return await self._request("GET", f"/vault/{_path_id(doc_id)}/related", params=params)
+
+        return await self._page(ask, {"group_by": "doc"}, limit=limit, offset=0, by_doc=True, slow=False)
+
+    async def _page(
+        self,
+        ask: Callable[[int], Awaitable[dict[str, Any]]],
+        options: dict[str, Any],
+        *,
+        limit: int,
+        offset: int,
+        by_doc: bool,
+        slow: bool,
+    ) -> dict[str, Any]:
+        """One page of results. `ask(n)` requests n of them.
+
+        A server without search options ignores group_by and offset and answers with
+        sections from the top. From one, take up to LEGACY_LIMIT sections and cut the
+        page here, saying so when it comes out short. A slow (reranked) search isn't
+        asked twice: its first answer is used, and later searches ask for the most.
+        """
+        cut_here = by_doc or offset > 0
+        asked = LEGACY_LIMIT if cut_here and self._has_options is False else limit
+        data = await ask(asked)
+        self._has_options = "applied" in data
+        if self._has_options:
+            hits = data.get("results") or []
+            if len(hits) > limit:  # asked for LEGACY_LIMIT before learning the server has options
+                data = {**data, "results": hits[:limit], "has_more": True}
+            return _settle(data, options)
+        if not cut_here:
+            return _settle(data, options)
+        if asked < LEGACY_LIMIT and not slow and not _enough(data, asked, offset + limit, by_doc):
+            asked = LEGACY_LIMIT
+            data = await ask(asked)
+        sections = data.get("results") or []
+        hits = _group(sections) if by_doc else sections
+        page = hits[offset : offset + limit]
+        out = {**data, "results": page, "has_more": len(hits) > offset + limit}
+        if len(page) < limit and len(sections) >= asked:
+            missing = " or ".join(what for what, on in (("group by document", by_doc), ("page", offset > 0)) if on)
+            out["note"] = (
+                f"{len(page)} of the {limit} results asked for. This vault server can't {missing}, "
+                f"so these come from its best {len(sections)} sections; the operator can update "
+                "amperstand-core for more."
+            )
+        return _settle(out, {k: v for k, v in options.items() if k not in ("group_by", "offset")})
 
     async def list_docs(
         self,
@@ -146,11 +199,26 @@ class VaultClient:
         if cursor:
             params["cursor"] = cursor
         names = {"since": "captured_since", "until": "captured_until"}
-        params |= {names.get(k, k): v for k, v in filters.given().items()}
-        data = await self._request("GET", "/vault", params=params)
-        if any(not _fits(item, filters) for item in data.get("items") or []):
-            data["not_applied"] = sorted(filters.given())
+        given = {names.get(k, k): v for k, v in filters.given().items()}
+        data = await self._request("GET", "/vault", params=params | given)
+        if given and not await self._lists_filter():
+            data["not_applied"] = sorted(given)
         return data
+
+    async def _lists_filter(self) -> bool:
+        """Whether the server filters lists. A list answer doesn't say which filters it
+        used, but list filters come with the search options and GET /vault/authors: this
+        asks for one author when no answer has shown the options yet. A server without
+        the route answers 404; any other answer means the route is there."""
+        if self._has_options is not True:
+            try:
+                await self._request("GET", "/vault/authors", params={"limit": 1})
+                self._has_options = True
+            except VaultError as exc:
+                if exc.status is None:
+                    raise
+                self._has_options = exc.status != 404
+        return self._has_options
 
     async def authors(self, *, limit: int, filters: Filters) -> dict[str, Any]:
         return await self._newer("/vault/authors", "a list of authors", {"limit": limit, **filters.given()})
@@ -202,26 +270,28 @@ class VaultClient:
 
 
 def _settle(data: dict[str, Any], wanted: Iterable[str]) -> dict[str, Any]:
-    """Older servers ignore options they don't know. The answer of a newer one
-    says which it used, so name the rest in `not_applied`. One result per
-    document can be made up for here."""
+    """Name the options the server didn't use in `not_applied`. A server with search
+    options lists the ones it used in `applied`; one without them ignores them all."""
     missing = set(wanted) - (data.get("applied") or {}).keys()
-    if "group_by" in missing:
-        missing.discard("group_by")
-        first: dict[str, dict[str, Any]] = {}
-        for hit in data.get("results") or []:
-            seen = first.setdefault(hit["doc_id"], {**hit, "matches": 0})
-            seen["matches"] += 1
-        data = {**data, "results": list(first.values())}
     return {**data, "not_applied": sorted(missing)} if missing else data
 
 
-def _fits(item: dict[str, Any], filters: Filters) -> bool:
-    """Whether a listed document can be the answer to `filters`."""
-    day = (item.get("captured_at") or "")[:10]
-    if day and ((filters.since and day < filters.since[:10]) or (filters.until and day > filters.until[:10])):
-        return False
-    return not filters.type or (item.get("type") or "").lower() == filters.type.lower()
+def _group(sections: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Each doc's best section, in order, with how many of its sections matched."""
+    first: dict[str, dict[str, Any]] = {}
+    for hit in sections:
+        seen = first.setdefault(hit["doc_id"], {**hit, "matches": 0})
+        seen["matches"] += 1
+    return list(first.values())
+
+
+def _enough(data: dict[str, Any], asked: int, needed: int, by_doc: bool) -> bool:
+    """Whether an answer of a server without search options can fill the page: it
+    has enough results, or fewer than asked for, so nothing more to get."""
+    sections = data.get("results") or []
+    if len(sections) < asked:
+        return True
+    return len(_group(sections) if by_doc else sections) >= needed
 
 
 def _path_id(doc_id: str) -> str:

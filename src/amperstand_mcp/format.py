@@ -64,15 +64,22 @@ def _when(ts: str | None) -> str:
     return ts[:16].replace("T", " ") if ts else "?"
 
 
+# Options whose loss means the results aren't narrowed down.
+_FILTERS = {"since", "until", "captured_since", "captured_until", "author", "type"}
+
+
 def _not_applied(data: dict[str, Any]) -> list[str]:
+    """Warnings for the top of an answer: options the server ignored, a short page."""
+    out = []
     names = data.get("not_applied")
-    if not names:
-        return []
-    return [
-        f"**Not filtered: this vault server is too old for {', '.join(names)}.** "
-        "Check the dates and authors below yourself; the operator needs to update amperstand-core.",
-        "",
-    ]
+    if names:
+        line = f"**This vault server ignored {', '.join(names)}.**"
+        if _FILTERS & set(names):
+            line += " The results are not filtered by them: check the dates, authors and types below yourself."
+        out += [line + " The operator can update amperstand-core to get them.", ""]
+    if data.get("note"):
+        out += [f"_{data['note']}_", ""]
+    return out
 
 
 def _about(item: dict[str, Any]) -> str:
@@ -118,6 +125,7 @@ def format_hits(
                 "meta": meta,
                 "has_more": bool(data.get("has_more")),
                 "not_applied": data.get("not_applied") or [],
+                "note": data.get("note"),
             }
         )
     if not hits:
