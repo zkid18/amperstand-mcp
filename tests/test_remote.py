@@ -32,6 +32,8 @@ ALL_ROUTES = {
     ("POST", "/vault/search/semantic"): httpx.Response(200, json={"results": [HIT]}),
     ("GET", f"/vault/{DOC_ID}"): httpx.Response(200, json=DOC),
     ("GET", f"/vault/{DOC_ID}/related"): httpx.Response(200, json={"results": [HIT]}),
+    ("GET", "/vault/authors"): httpx.Response(200, json={"items": [{"author": "Ann Lee", "docs": 1, "last_captured": None}]}),
+    ("GET", "/sync/status"): httpx.Response(200, json={"mailboxes": [], "feeds": [], "types": []}),
 }
 
 
@@ -184,6 +186,8 @@ async def test_signed_in_client_can_use_every_tool_and_only_reads(site):
                 "amperstand_get_doc",
                 "amperstand_related_docs",
                 "amperstand_list_recent",
+                "amperstand_list_authors",
+                "amperstand_sync_status",
             }
             assert all(t.annotations.read_only_hint for t in tools)
             found = await client.call_tool("amperstand_search", {"query": "hardware"})
@@ -191,9 +195,13 @@ async def test_signed_in_client_can_use_every_tool_and_only_reads(site):
                 assert not (await client.call_tool("amperstand_search", {"query": "x", "mode": mode})).is_error
             doc = await client.call_tool("amperstand_get_doc", {"doc_id": DOC_ID})
             related = await client.call_tool("amperstand_related_docs", {"doc_id": DOC_ID})
-            recent = await client.call_tool("amperstand_list_recent", {})
+            recent = await client.call_tool("amperstand_list_recent", {"author": "ann"})
+            authors = await client.call_tool("amperstand_list_authors", {})
+            sync = await client.call_tool("amperstand_sync_status", {})
     for result in (found, doc, related, recent):
         assert not result.is_error and DOC_ID in text(result) and API_KEY not in text(result)
+    assert not authors.is_error and "Ann Lee" in text(authors)
+    assert not sync.is_error and "## Mailboxes" in text(sync)
     # Links open the vault's public address, not the loopback one.
     assert f"{site.base}/ui/#/doc/{DOC_ID}" in text(found) and "vault.test" not in text(found)
     assert {(r.method, r.url.path) for r in site.vault.requests} == set(ALL_ROUTES)
