@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import sys
-from typing import Annotated
+from typing import Annotated, Any
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
@@ -60,12 +60,14 @@ Fmt = Annotated[
 ]
 
 
-def build_server(client: VaultClient) -> MCPServer:
+def build_server(client: VaultClient, **server_options: Any) -> MCPServer:
+    """Build the server. `server_options` go to MCPServer (the remote server passes its auth settings)."""
     mcp = MCPServer(
         "amperstand_mcp",
         title="Amperstand vault",
         instructions=INSTRUCTIONS,
         version=__version__,
+        **server_options,
     )
 
     @mcp.tool(title="Search the vault", annotations=READ_ONLY)
