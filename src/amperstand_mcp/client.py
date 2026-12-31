@@ -37,6 +37,9 @@ class VaultError(Exception):
 class VaultConfig:
     base_url: str
     api_key: str
+    # Where people open the vault in a browser, when that differs from base_url
+    # (the remote server talks to the vault over loopback).
+    public_url: str | None = None
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> VaultConfig:
@@ -56,7 +59,7 @@ class VaultClient:
 
     def doc_url(self, doc_id: str) -> str:
         """Link to the doc in the server's web UI."""
-        return f"{self.config.base_url}/ui/#/doc/{doc_id}"
+        return f"{self.config.public_url or self.config.base_url}/ui/#/doc/{doc_id}"
 
     async def search(self, query: str, *, mode: SearchMode, limit: int, rerank: bool) -> dict[str, Any]:
         if mode == "hybrid":

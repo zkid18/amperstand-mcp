@@ -1,0 +1,34 @@
+[Unit]
+Description=Amperstand remote MCP server (read-only connector for Claude)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=amperstand-mcp
+Group=amperstand-mcp
+# The vault's own env file (for its API key), then this service's settings.
+EnvironmentFile=@VAULT_ENV@
+EnvironmentFile=/etc/amperstand-mcp/env
+ExecStart=/opt/amperstand-mcp/venv/bin/amperstand-mcp-remote
+StateDirectory=amperstand-mcp
+StateDirectoryMode=0700
+Restart=on-failure
+RestartSec=5
+
+# This service only talks to the vault over HTTP on this machine. It has no access to its files.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+CapabilityBoundingSet=
+IPAddressDeny=any
+IPAddressAllow=localhost
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

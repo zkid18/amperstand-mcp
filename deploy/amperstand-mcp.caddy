@@ -1,0 +1,23 @@
+# HTTPS for the vault and its Claude connector. Written by install-remote.sh.
+# Caddy gets and renews the certificate by itself.
+@HOST@ {
+	encode gzip
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options nosniff
+		-Server
+	}
+
+	@connector path /mcp /authorize /token /register /.well-known/oauth-protected-resource /.well-known/oauth-protected-resource/mcp /.well-known/oauth-authorization-server
+	handle @connector {
+		reverse_proxy 127.0.0.1:8766 {
+			# Pass streamed answers on as they come.
+			flush_interval -1
+		}
+	}
+
+	# Everything else is the vault itself: its web UI and API, still behind its API key.
+	handle {
+		reverse_proxy 127.0.0.1:8765
+	}
+}
