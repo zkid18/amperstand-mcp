@@ -2,7 +2,7 @@
 
 MCP server for an [Amperstand](https://github.com/zkid18/amperstand-core) vault. Any MCP client (Claude Code, Claude Desktop, Cursor) can search the vault, read documents in full and find related ones, citing documents by id.
 
-It talks to the vault server's HTTP API with your API key. It runs locally over stdio and needs no changes on the server.
+It talks to the vault server's HTTP API with your API key. It runs locally over stdio and needs no changes on the server. To use the vault from claude.ai, the mobile apps or Cowork, with your computer off, put the [remote server](REMOTE.md) next to the vault.
 
 ## Tools
 
