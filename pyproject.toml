@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "amperstand-mcp"
-version = "0.1.0"
+version = "0.2.0"
 description = "MCP server for an Amperstand vault: search, read and browse captured documents from any MCP client."
 readme = "README.md"
 requires-python = ">=3.10"

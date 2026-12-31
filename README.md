@@ -2,22 +2,32 @@
 
 MCP server for an [Amperstand](https://github.com/zkid18/amperstand-core) vault. Any MCP client (Claude Code, Claude Desktop, Cursor) can search the vault, read documents in full and find related ones, citing documents by id.
 
-It talks to the vault server's HTTP API with your API key. It runs locally over stdio and needs no changes on the server. To use the vault from claude.ai, the mobile apps or Cowork, with your computer off, put the [remote server](REMOTE.md) next to the vault.
+It talks to the vault server's HTTP API with your API key and runs locally over stdio. To use the vault from claude.ai, the mobile apps or Cowork, with your computer off, put the [remote server](REMOTE.md) next to the vault.
 
 ## Tools
 
 | Tool | What it does |
 | --- | --- |
-| `amperstand_search` | Search in `hybrid` (default), `keyword` or `semantic` mode. Returns sections with `doc_id`, snippet, score and a web UI link. `rerank: true` re-scores hybrid results for precision. |
-| `amperstand_get_doc` | Read one document: metadata and Markdown body, paged by `offset` / `max_chars` for long documents. |
+| `amperstand_search` | Search in `hybrid` (default), `keyword` or `semantic` mode, limited by `since`, `until`, `author` and `type`. One result per document, with title, author, date, best passage and a web UI link. `prefer_recent` lets newer documents move up, `offset` pages, `rerank: true` re-scores hybrid results for precision. |
+| `amperstand_get_doc` | Read one document: metadata and Markdown body, paged by `offset` / `max_chars`. `plain_text: true` leaves out images and link addresses, which in newsletters can be most of the text. |
 | `amperstand_related_docs` | Documents similar in meaning to a given one. |
-| `amperstand_list_recent` | Newest documents by capture or update time, filtered by `since`, paged by `cursor`. |
+| `amperstand_list_recent` | Newest documents by capture or update time, filtered by `captured_since`, `captured_until`, `author`, `type` and `since` (last change), paged by `cursor`. |
+| `amperstand_list_authors` | Who the vault holds, with the number of documents and the newest date. |
+| `amperstand_sync_status` | The state of each mailbox and RSS feed, with its last check and last error, and the newest document of each type. |
 
 Every tool is read-only and takes `response_format: "markdown" | "json"`.
 
 The `amperstand_research` prompt takes a question and tells the model how to search the vault from several angles and cite what it finds.
 
 Hybrid search asks the server for keyword-only results when semantic search is unavailable, and labels them as such. With `rerank: true`, a request can take 20–60 seconds on a small CPU-only server; the tool waits up to 120 seconds.
+
+### Vault server version
+
+The filters, `prefer_recent`, `offset`, one result per document, `amperstand_list_authors` and `amperstand_sync_status` need an `amperstand-core` server that has them. Against one that doesn't:
+
+- Search and related documents group and page the best sections the server returns, and say when that gives fewer results than asked for.
+- Results start with a line naming the options the server ignored.
+- `amperstand_list_authors` and `amperstand_sync_status` return an error saying the server lacks them.
 
 ## Install
 

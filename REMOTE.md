@@ -1,7 +1,7 @@
 # Remote server: the vault in every Claude app
 
-`amperstand-mcp-remote` serves the same four read-only tools over HTTPS, so claude.ai, the mobile
-apps, Cowork and Claude Desktop can use the vault with your computer off.
+`amperstand-mcp-remote` serves the same read-only tools as the stdio server over HTTPS, so
+claude.ai, the mobile apps, Cowork and Claude Desktop can use the vault with your computer off.
 
 ```
 Claude  --HTTPS + sign-in-->  Caddy  -->  amperstand-mcp-remote 127.0.0.1:8766  -->  vault 127.0.0.1:8765
